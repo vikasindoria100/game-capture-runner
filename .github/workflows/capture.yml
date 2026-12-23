@@ -88,7 +88,8 @@ jobs:
 
       - name: Download the game
         # a short download is not fatal: assets.py also fetches the files CrazyGames' page lists
-        run: python "$S/get_game.py" "$GAME" --wait 180 || echo "::warning::$GAME: the browser download came up short"
+        run: |
+          python "$S/get_game.py" "$GAME" --wait 180 || echo "::warning::the browser download came up short for $GAME"
 
       - name: Unpack art, sounds, fonts and models
         run: python "$S/assets.py" "$GAME"
