@@ -1,0 +1,101 @@
+name: Capture game assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      games:
+        description: "Game slugs, separated by commas"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.m.outputs.list }}
+    steps:
+      - id: m
+        env:
+          GAMES: ${{ inputs.games }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          s = [x.strip() for x in os.environ["GAMES"].split(",") if x.strip()]
+          bad = [x for x in s if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,99}", x)]
+          if bad: raise SystemExit(f"not a game slug: {bad}")
+          print("list=" + json.dumps(s))
+          PY
+
+  capture:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        game: ${{ fromJson(needs.plan.outputs.list) }}
+    env:
+      GAME: ${{ matrix.game }}
+      FFDEC_JAR: /home/runner/ffdec/ffdec-cli.jar
+      S: .claude/skills/capture-game/scripts
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Python packages and browser
+        run: |
+          pip install -q -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Flash unpacker (JPEXS)
+        uses: actions/cache@v4
+        with:
+          path: ~/ffdec
+          key: ffdec-26.6.0
+      - run: |
+          [ -f ~/ffdec/ffdec-cli.jar ] || { curl -sSL -o /tmp/ffdec.zip https://github.com/jindrapetrik/jpexs-decompiler/releases/download/version26.6.0/ffdec_26.6.0.zip && unzip -q /tmp/ffdec.zip -d ~/ffdec; }
+
+      - name: rclone
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          curl -sSL https://rclone.org/install.sh | sudo bash > /dev/null
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          chmod 600 ~/.config/rclone/rclone.conf
+
+      - name: Download the game
+        run: python "$S/get_game.py" "$GAME" --wait 180
+
+      - name: Unpack art, sounds, fonts and models
+        run: python "$S/assets.py" "$GAME"
+
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          from pathlib import Path
+          g = Path("output/game-capture") / os.environ["GAME"]
+          a = g / "assets.json"
+          if not a.exists(): print(f"### {os.environ['GAME']}\nNo assets.json (download or unpack failed)."); raise SystemExit
+          r = json.loads(a.read_text())
+          print(f"### {r.get('game')} ({r.get('made_with')})")
+          print(f"pictures {r.get('art_total')} · sounds {r.get('sounds')} · fonts {r.get('fonts')} · models {r.get('models')} · text {r.get('text_assets')} · sheets cut {len(r.get('sheets_cut', []))}")
+          for n in (r.get("not_unpacked") or [])[:5] + (r.get("notes") or [])[:5]: print(f"- {n}")
+          PY
+
+      - name: Upload to Google Drive
+        run: python "$S/assets.py" "$GAME" --upload-only

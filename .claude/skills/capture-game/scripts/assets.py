@@ -1,0 +1,461 @@
+"""Quick asset pass: unpacks the pictures, sprites, sounds, fonts and models from a game that get_game.py downloaded.
+
+  nice -n 15 python3 .claude/skills/capture-game/scripts/assets.py SLUG [--upload] [--keep]
+
+Reads output/game-capture/SLUG/source-data/ and writes, in the same game folder:
+  art/files/            pictures exactly as the game ships them (sprite sheets included)
+  art/pieces/SHEET/     each sprite cut out of a sprite sheet that came with a map of its pieces (TexturePacker/Phaser JSON, Spine/libGDX .atlas, Cocos .plist)
+  art/unity-sprites/    Unity sprites; art/unity-textures/ Unity textures
+  art/flash/            Flash pictures, shapes (SVG) and sprites
+  art/embedded/         pictures written inside the code as base64
+  sounds/  fonts/  models/  text-assets/
+  art/contact-sheet-N.jpg   every picture at a glance, on a checked background
+  assets.json           what was found, where it came from, and what could not be unpacked
+--upload  copies the results, the game's files and the store page to gdrive:Game Captures/<Game name>/ (folders of more than 100 files go up as one .zip each,
+          listed in ZIPPED.txt; rclone checks every file as it uploads), then deletes the Mac copy (keeps progress.json).
+--keep    with --upload, keeps the Mac copy too.
+--upload-only  uploads what an earlier run unpacked, without unpacking again.
+Names stay as the game has them; sorting into folders such as "towers" or "dragons" is left for later.
+"""
+import argparse, base64, hashlib, json, plistlib, re, shutil, subprocess, sys, io, os
+from pathlib import Path
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[4]; OUT = ROOT / "output/game-capture"
+IMG = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".avif", ".ktx", ".ktx2", ".basis", ".astc", ".pvr", ".dds"}
+SND = {".mp3", ".ogg", ".wav", ".m4a", ".aac", ".opus", ".flac", ".weba"}
+FNT = {".ttf", ".otf", ".woff", ".woff2", ".fnt", ".eot"}
+MOD = {".glb", ".gltf", ".babylon", ".obj", ".fbx", ".dae", ".3ds", ".stl", ".bin"}
+FFDEC = Path(os.environ.get("FFDEC_JAR") or Path.home() / "game-tools/ffdec/ffdec-cli.jar")
+JAVA = os.environ.get("JAVA_BIN") or ("/opt/homebrew/opt/openjdk/bin/java" if Path("/opt/homebrew/opt/openjdk/bin/java").exists() else "java")
+
+
+def safe(name):
+    return re.sub(r"[^\w.\-]+", "_", name).strip("_")[:120] or "x"
+
+
+class Pass:
+    def __init__(s, slug):
+        s.slug = slug; s.g = OUT / slug; s.src = s.g / "source-data"
+        if not s.src.is_dir(): sys.exit(f"No {s.src}. Run get_game.py first.")
+        s.rep = dict(game=slug, from_files=0, art={}, sounds=0, fonts=0, models=0, text_assets=0, sheets_cut=[], not_unpacked=[], notes=[])
+        s.seen = set()
+
+    def put(s, data, rel, kind):
+        """write bytes once per unique content"""
+        h = hashlib.sha1(data).hexdigest()
+        if h in s.seen: return None
+        s.seen.add(h); p = s.g / rel; p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists(): p = p.with_name(p.stem + "-" + h[:6] + p.suffix)
+        p.write_bytes(data)
+        if kind == "art": k = rel.split("/")[1]; s.rep["art"][k] = s.rep["art"].get(k, 0) + 1
+        elif kind in ("sounds", "fonts", "models", "text_assets"): s.rep[kind] += 1
+        return p
+
+    @staticmethod
+    def audio_only(f):
+        import imageio_ffmpeg
+        r = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(f)], capture_output=True, text=True)
+        return "Audio:" in r.stderr and "Video:" not in r.stderr
+
+    def files(s):
+        return [f for f in s.src.rglob("*") if f.is_file()]
+
+    # ---------- empty downloads ----------
+    def refill(s):
+        """get_game.py sometimes saves a file with 0 bytes (seen: Construct .webp sheets). Fetch those again from the game's own address."""
+        dl = s.g / "download.json"
+        if not dl.exists(): return
+        import urllib.request
+        d = json.loads(dl.read_text()); base = d.get("base") or ""
+        for rel, info in (d.get("files") or {}).items():
+            f = s.src / rel
+            if not f.is_file() or f.stat().st_size: continue
+            url = info.get("url") if isinstance(info, dict) else None
+            if not url: continue
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "capture-game/1.0", "Referer": base + "index.html"})
+                data = urllib.request.urlopen(req, timeout=60).read()
+                if data: f.write_bytes(data); s.rep.setdefault("refilled", []).append(rel)
+            except Exception as e: s.rep["notes"].append(f"{rel}: empty download, fetch again failed ({e})")
+        # Flash games run in Ruffle, which may not have loaded the .swf when get_game.py stopped
+        if not any(s.src.rglob("*.swf")):
+            for h in s.src.rglob("*.htm*"):
+                for url in set(re.findall(r'https?://[^"\'\s]+?\.swf', h.read_text(errors="ignore"))):
+                    try:
+                        data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "capture-game/1.0"}), timeout=120).read()
+                        (s.src / Path(url).name).write_bytes(data); s.rep.setdefault("refilled", []).append(Path(url).name)
+                    except Exception as e: s.rep["notes"].append(f"{url}: fetch failed ({e})")
+        if s.rep.get("refilled"): s.rep["notes"].append(f"{len(s.rep['refilled'])} files were saved empty by get_game.py and fetched again")
+
+    # ---------- plain files ----------
+    def real_names(s):
+        """PlayCanvas keeps files as files/assets/<id>/1/<name>; its config.json gives each one's real name and type"""
+        from urllib.parse import unquote
+        m = {}
+        for c in s.src.rglob("config.json"):
+            try: a = json.loads(c.read_bytes()).get("assets")
+            except Exception: continue
+            if not isinstance(a, dict): continue
+            for v in a.values():
+                url = ((v.get("file") or {}).get("url") or "").split("?")[0] if isinstance(v, dict) else ""
+                if url: m[unquote(url)] = f"{v.get('type','')}-{Path(v.get('name') or url).stem}{Path(unquote(url)).suffix}"
+        return m
+
+    def plain(s):
+        names = s.real_names()
+        for f in s.files():
+            s.rep["from_files"] += 1
+            r0 = str(f.relative_to(s.src)); ext = f.suffix.lower()
+            rel = safe(names[r0]) if r0 in names else safe(r0.replace("/", "__"))
+            if ext in IMG: s.put(f.read_bytes(), f"art/files/{rel}", "art")
+            elif ext in SND or (ext == ".webm" and s.audio_only(f)): s.put(f.read_bytes(), f"sounds/{rel}", "sounds")
+            elif ext in FNT: s.put(f.read_bytes(), f"fonts/{rel}", "fonts")
+            elif ext in MOD and (ext != ".bin" or any(f.parent.glob("*.gltf"))): s.put(f.read_bytes(), f"models/{rel}", "models")
+
+    # ---------- base64 inside code ----------
+    def embedded(s):
+        pat = re.compile(rb"data:(image|audio|font|application/(?:font|x-font)[\w\-]*)/?([\w.+\-]*);base64,([A-Za-z0-9+/=]{200,})")
+        n = 0
+        for f in s.files():
+            if f.suffix.lower() not in {".js", ".css", ".html", ".json", ".htm"} or f.stat().st_size > 60e6: continue
+            for m in pat.finditer(f.read_bytes()):
+                kind, sub, b64 = m.group(1).decode(), m.group(2).decode(), m.group(3)
+                try: data = base64.b64decode(b64 + b"=" * (-len(b64) % 4))
+                except Exception: continue
+                ext = {"svg+xml": ".svg", "jpeg": ".jpg", "mpeg": ".mp3", "x-wav": ".wav"}.get(sub, "." + (sub or "bin"))
+                n += 1; name = f"{safe(f.stem)}-{n:04d}{ext}"
+                if kind == "image": s.put(data, f"art/embedded/{name}", "art")
+                elif kind == "audio": s.put(data, f"sounds/embedded-{name}", "sounds")
+                else: s.put(data, f"fonts/embedded-{name}", "fonts")
+
+    # ---------- sprite sheets with a map ----------
+    def find_image(s, near, name):
+        for c in [near.parent / name, *s.src.rglob(Path(name).name)]:
+            if c.is_file(): return c
+        return None
+
+    def cut(s, img, frames, sheet):
+        """frames: list of dict(name,x,y,w,h,rot,ox,oy,sw,sh)"""
+        try: im = Image.open(img).convert("RGBA")
+        except Exception: return 0
+        k = 0; d = f"art/pieces/{safe(sheet)}"
+        for fr in frames:
+            x, y, w, h = int(fr["x"]), int(fr["y"]), int(fr["w"]), int(fr["h"])
+            if w <= 0 or h <= 0: continue
+            if fr.get("rot"):
+                piece = im.crop((x, y, x + h, y + w)).rotate(fr.get("rot_dir", 90), expand=True)
+            else: piece = im.crop((x, y, x + w, y + h))
+            sw, sh = int(fr.get("sw") or piece.width), int(fr.get("sh") or piece.height)
+            if (sw, sh) != piece.size and sw >= piece.width and sh >= piece.height:
+                full = Image.new("RGBA", (sw, sh), (0, 0, 0, 0)); full.paste(piece, (int(fr.get("ox", 0)), int(fr.get("oy", 0)))); piece = full
+            b = io.BytesIO(); piece.save(b, "PNG")
+            if s.put(b.getvalue(), f"{d}/{safe(fr['name'].rsplit('.',1)[0] if fr['name'].lower().endswith(('.png','.jpg','.webp')) else fr['name'])}.png", "art"): k += 1
+        if k: s.rep["sheets_cut"].append(dict(sheet=sheet, image=str(img.relative_to(s.src)), pieces=k))
+        return k
+
+    def sheets(s):
+        for f in s.files():
+            ext = f.suffix.lower()
+            try:
+                if ext == ".json" and f.stat().st_size < 30e6:
+                    j = json.loads(f.read_bytes())
+                    groups = []
+                    if isinstance(j, dict) and "frames" in j and isinstance(j.get("meta"), dict) and j["meta"].get("image"):
+                        groups = [(j["meta"]["image"], j["frames"])]
+                    elif isinstance(j, dict) and isinstance(j.get("textures"), list):
+                        groups = [(t.get("image"), t.get("frames")) for t in j["textures"] if isinstance(t, dict) and t.get("image")]
+                    for imgname, frames in groups:
+                        img = s.find_image(f, imgname)
+                        if not img: s.rep["not_unpacked"].append(f"{f.name}: sheet image {imgname} not downloaded"); continue
+                        items = frames.items() if isinstance(frames, dict) else [(fr.get("filename") or fr.get("name") or str(i), fr) for i, fr in enumerate(frames or [])]
+                        out = []
+                        for name, fr in items:
+                            r = fr.get("frame") or {}
+                            if not r: continue
+                            sss = fr.get("spriteSourceSize") or {}; ss = fr.get("sourceSize") or {}
+                            out.append(dict(name=name, x=r["x"], y=r["y"], w=r["w"], h=r["h"], rot=bool(fr.get("rotated")), rot_dir=90,
+                                            ox=sss.get("x", 0), oy=sss.get("y", 0), sw=ss.get("w"), sh=ss.get("h")))
+                        s.cut(img, out, f"{f.stem}-{Path(imgname).stem}")
+                elif ext == ".atlas":
+                    s.spine(f)
+                elif ext == ".plist":
+                    p = plistlib.loads(f.read_bytes()); fr = p.get("frames"); meta = p.get("metadata") or {}
+                    if not isinstance(fr, dict): continue
+                    img = s.find_image(f, meta.get("textureFileName") or meta.get("realTextureFileName") or f.with_suffix(".png").name)
+                    if not img: s.rep["not_unpacked"].append(f"{f.name}: sheet image not downloaded"); continue
+                    nums = lambda t: [float(v) for v in re.findall(r"-?\d+\.?\d*", str(t))]
+                    out = []
+                    for name, d in fr.items():
+                        r = nums(d.get("frame") or d.get("textureRect") or "")
+                        if len(r) < 4: continue
+                        src = nums(d.get("sourceSize") or d.get("spriteSourceSize") or "")
+                        out.append(dict(name=name, x=r[0], y=r[1], w=r[2], h=r[3], rot=bool(d.get("rotated") or d.get("textureRotated")), rot_dir=90,
+                                        sw=src[0] if src else None, sh=src[1] if src else None))
+                    s.cut(img, out, f.stem)
+            except Exception as e:
+                if ext in (".atlas", ".plist"): s.rep["not_unpacked"].append(f"{f.name}: {str(e)[:80]}")
+
+    # ---------- engine project data that maps pieces of a sheet ----------
+    def engine_sheets(s):
+        for f in s.files():
+            if f.suffix.lower() != ".json" or f.stat().st_size > 60e6: continue
+            try: j = json.loads(f.read_bytes())
+            except Exception: continue
+            try:
+                if isinstance(j, dict) and isinstance(j.get("project"), list): s.construct(f, j["project"])
+                elif isinstance(j, dict) and isinstance(j.get("assets"), dict): s.playcanvas(f, j["assets"])
+                elif isinstance(j, list) and len(j) > 2 and isinstance(j[1], list) and "/import/" in str(f): s.cocos(f, j)
+            except Exception as e: s.rep["notes"].append(f"{f.name}: sheet data not read ({str(e)[:80]})")
+
+    def construct(s, f, proj):
+        """Construct 3 data.json: object type = [name, plugin, ..., animations]; animation = [name, speed, loop, ..., frames];
+        frame = [image path, size, x, y, w, h, ...]"""
+        groups = {}
+        def walk(x, owner, anim):
+            if not isinstance(x, list): return
+            if len(x) > 7 and isinstance(x[0], str) and isinstance(x[7], list) and x[7] and isinstance(x[7][0], list) and x[7][0] and isinstance(x[7][0][0], str) and x[7][0][0].startswith("images/"):
+                for i, fr in enumerate(x[7]):
+                    if len(fr) > 5 and all(isinstance(v, (int, float)) for v in fr[2:6]):
+                        groups.setdefault(fr[0], []).append(dict(name=f"{owner}-{x[0]}-{i:02d}", x=fr[2], y=fr[3], w=fr[4], h=fr[5]))
+                return
+            name = x[0] if x and isinstance(x[0], str) and not x[0].startswith("images/") else owner
+            for y in x: walk(y, name, anim)
+        walk(proj, "x", None)
+        for img, frames in groups.items():
+            im = s.find_image(f, img)
+            if im: s.cut(im, frames, "construct-" + Path(img).stem)
+            else: s.rep["not_unpacked"].append(f"{img}: sheet image not downloaded")
+
+    def playcanvas(s, f, assets):
+        for a in assets.values():
+            if not isinstance(a, dict) or a.get("type") != "textureatlas": continue
+            fr = (a.get("data") or {}).get("frames") or {}
+            if len(fr) < 2: continue
+            url = ((a.get("file") or {}).get("url") or "").split("?")[0]
+            from urllib.parse import unquote
+            im = s.src / unquote(url)
+            if not im.is_file(): im = s.find_image(f, Path(unquote(url)).name)
+            if not im: s.rep["not_unpacked"].append(f"{a.get('name')}: atlas image not downloaded"); continue
+            H = Image.open(im).height
+            out = [dict(name=v.get("name") or k, x=v["rect"][0], y=H - v["rect"][1] - v["rect"][3], w=v["rect"][2], h=v["rect"][3]) for k, v in fr.items() if v.get("rect")]
+            s.cut(im, out, "playcanvas-" + Path(a.get("name") or k).stem)
+
+    def cocos(s, f, pack):
+        """Cocos Creator 2.x packed import file: shared ids in pack[1]; a SpriteFrame is [[{name, rect, rotated, ...}], ..., [index of its texture]]"""
+        B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; V = {c: i for i, c in enumerate(B64)}; HX = "0123456789abcdef"
+        def dec(u):
+            if len(u) != 22: return u
+            o = list(u[:2])
+            for i in range(2, 22, 2):
+                l, r = V[u[i]], V[u[i + 1]]; o += [HX[l >> 2], HX[((l & 3) << 2) | (r >> 4)], HX[r & 15]]
+            h = "".join(o); return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+        ids = pack[1]; native = f.parents[2] / "native"; groups = {}
+        def tex(k):
+            if not isinstance(k, int) or k >= len(ids) or not isinstance(ids[k], str): return None
+            u = dec(ids[k]); return next((c for c in native.glob(f"{u[:2]}/{u}*") if c.suffix.lower() in IMG), None)
+        def walk(x):
+            if not isinstance(x, list): return
+            if x and isinstance(x[0], list) and x[0] and isinstance(x[0][0], dict) and "rect" in x[0][0] and "name" in x[0][0]:
+                d = x[0][0]; last = x[-1] if isinstance(x[-1], list) and x[-1] else None
+                im = tex(last[0]) if last else None
+                if im and len(d["rect"]) == 4:
+                    r = d["rect"]; osz = d.get("originalSize") or [None, None]
+                    groups.setdefault(im, []).append(dict(name=d["name"], x=r[0], y=r[1], w=r[2], h=r[3], rot=bool(d.get("rotated")), rot_dir=90))
+                return
+            for y in x: walk(y)
+        walk(pack)
+        for im, frames in groups.items():
+            if len(frames) > 1 or (frames and Image.open(im).size != (frames[0]["w"], frames[0]["h"])):
+                s.cut(im, frames, "cocos-" + im.stem[:12])
+
+    def spine(s, f):
+        lines = f.read_text(errors="ignore").splitlines(); page = None; cur = None; out = []
+        def flush():
+            if page and out: s.cut(page, out, f"{f.stem}-{page.stem}")
+        for raw in lines + [""]:
+            line = raw.strip()
+            if not line:
+                continue
+            if ":" not in line and not raw.startswith((" ", "\t")):
+                if re.search(r"\.(png|jpg|webp)$", line, re.I):
+                    flush(); out = []; page = s.find_image(f, line); cur = None
+                else:
+                    cur = dict(name=line, x=0, y=0, w=0, h=0); out.append(cur)
+                continue
+            k, v = [t.strip() for t in line.split(":", 1)]
+            nums = [int(float(t)) for t in re.findall(r"-?\d+\.?\d*", v)]
+            if cur is None: continue
+            if k == "xy": cur["x"], cur["y"] = nums[:2]
+            elif k == "size": cur["w"], cur["h"] = nums[:2]
+            elif k == "bounds": cur["x"], cur["y"], cur["w"], cur["h"] = nums[:4]
+            elif k == "rotate": cur["rot"] = v not in ("false", "0"); cur["rot_dir"] = -90 if v in ("true", "90") else (-int(nums[0]) if nums else -90)
+            elif k == "orig" and len(nums) >= 2: cur["sw"], cur["sh"] = nums[:2]
+            elif k == "offset" and len(nums) >= 2: cur["ox"], cur["oy"] = nums[0], 0
+            elif k == "offsets" and len(nums) >= 4: cur["ox"], cur["oy"], cur["sw"], cur["sh"] = nums[:4]
+        for fr in out:  # rotated regions are stored with width/height of the unrotated piece
+            if fr.get("rot"): fr["w"], fr["h"] = fr["w"], fr["h"]
+        flush()
+
+    # ---------- Unity ----------
+    def unity(s):
+        cands = [f for f in s.files() if re.search(r"\.(data|unityweb|bundle|assets|unity3d)(\.br|\.gz)?$|\.data\.unityweb$", f.name, re.I)]
+        if not cands: return
+        try:
+            import UnityPy
+        except ImportError:
+            s.rep["not_unpacked"].append("Unity files found but UnityPy is not installed"); return
+        for f in cands:
+            data = f.read_bytes()
+            for dec in (lambda b: b, lambda b: __import__("brotli").decompress(b), lambda b: __import__("gzip").decompress(b)):
+                try:
+                    env = UnityPy.load(dec(data))
+                    if env.objects: break
+                except Exception: env = None
+            if not env or not env.objects:
+                s.rep["not_unpacked"].append(f"{f.name}: Unity file could not be opened"); continue
+            n = 0
+            for o in env.objects:
+                t = o.type.name
+                try:
+                    if t in ("Sprite", "Texture2D"):
+                        d = o.read(); name = safe(getattr(d, "m_Name", "") or getattr(d, "name", "") or f"{t}-{o.path_id}")
+                        im = d.image
+                        if im is None or im.width * im.height <= 4: continue
+                        b = io.BytesIO(); im.save(b, "PNG")
+                        s.put(b.getvalue(), f"art/unity-{'sprites' if t == 'Sprite' else 'textures'}/{name}.png", "art"); n += 1
+                    elif t == "AudioClip":
+                        d = o.read()
+                        for nm, wav in d.samples.items(): s.put(wav, f"sounds/{safe(nm)}" + ("" if nm.lower().endswith(".wav") else ".wav"), "sounds")
+                    elif t == "Font":
+                        d = o.read(); fd = bytes(getattr(d, "m_FontData", b"") or b"")
+                        if fd: s.put(fd, f"fonts/{safe(d.m_Name)}" + (".otf" if fd[:4] == b"OTTO" else ".ttf"), "fonts")
+                    elif t == "TextAsset":
+                        d = o.read(); sc = d.m_Script
+                        data2 = sc.encode("utf-8", "surrogateescape") if isinstance(sc, str) else bytes(sc)
+                        s.put(data2, f"text-assets/{safe(d.m_Name)}.txt", "text_assets")
+                    elif t == "Mesh":
+                        d = o.read(); obj = d.export()
+                        if obj and len(obj) > 200: s.put(obj.encode(), f"models/{safe(d.m_Name)}.obj", "models")
+                except Exception as e:
+                    s.rep.setdefault("unity_errors", 0); s.rep["unity_errors"] += 1
+            s.rep["notes"].append(f"Unity: {f.name} unpacked ({n} pictures)")
+
+    # ---------- Flash ----------
+    def flash(s):
+        swfs = [f for f in s.files() if f.suffix.lower() == ".swf"]
+        if not swfs: return
+        if not FFDEC.exists(): s.rep["not_unpacked"].append("Flash .swf found but the JPEXS unpacker (~/game-tools/ffdec/ffdec-cli.jar, with Java from brew openjdk) is not installed"); return
+        for f in swfs:
+            tmp = s.g / "_ffdec" / safe(f.stem)
+            r = subprocess.run([JAVA, "-jar", str(FFDEC), "-format", "shape:svg,morphshape:svg,sprite:png,image:png_gif_jpeg,sound:mp3_wav,font:ttf,text:plain",
+                                "-export", "image,shape,sprite,sound,font,text", str(tmp), str(f)], capture_output=True, text=True, timeout=1800,
+                               env={**os.environ, "PATH": (str(Path(JAVA).parent) + ":" if os.path.isabs(JAVA) else "") + os.environ.get("PATH", "")})
+            if not tmp.exists(): s.rep["not_unpacked"].append(f"{f.name}: JPEXS failed: {(r.stderr or r.stdout)[-200:]}"); continue
+            for p in tmp.rglob("*"):
+                if not p.is_file(): continue
+                part = p.relative_to(tmp).parts[0]; ext = p.suffix.lower(); rel = safe("__".join(p.relative_to(tmp).parts[1:]))
+                if ext in SND: s.put(p.read_bytes(), f"sounds/{safe(f.stem)}__{rel}", "sounds")
+                elif ext in FNT: s.put(p.read_bytes(), f"fonts/{safe(f.stem)}__{rel}", "fonts")
+                elif ext in IMG: s.put(p.read_bytes(), f"art/flash/{part}/{rel}", "art")
+                elif ext == ".txt": s.put(p.read_bytes(), f"text-assets/{safe(f.stem)}__{rel}", "text_assets")
+            shutil.rmtree(s.g / "_ffdec", ignore_errors=True)
+
+    # ---------- other engines ----------
+    def others(s):
+        for f in s.files():
+            if f.suffix.lower() == ".pck": s.rep["not_unpacked"].append(f"{f.name}: Godot pack; needs GDRE Tools")
+            if re.search(r"\.arc[di]\d*$", f.name): s.rep["not_unpacked"].append(f"{f.name}: Defold archive; not unpacked yet")
+            if f.name == "game.unx" or f.suffix.lower() == ".unx": s.rep["not_unpacked"].append(f"{f.name}: GameMaker data; textures are usually also shipped as PNG files")
+
+    # ---------- contact sheets ----------
+    def sheets_view(s):
+        pics = sorted(p for p in (s.g / "art").rglob("*") if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"} and not p.name.startswith("contact-sheet"))
+        T, C, per = 128, 12, 144
+        for i in range(0, len(pics), per):
+            chunk = pics[i:i + per]; rows = (len(chunk) + C - 1) // C
+            sheet = Image.new("RGB", (C * T, rows * (T + 14)), (128, 128, 128))
+            chk = Image.new("RGB", (T, T), (150, 150, 150))
+            for y in range(0, T, 16):
+                for x in range(0, T, 16):
+                    if (x // 16 + y // 16) % 2: chk.paste((110, 110, 110), (x, y, x + 16, y + 16))
+            from PIL import ImageDraw
+            d = ImageDraw.Draw(sheet)
+            for j, p in enumerate(chunk):
+                x, y = (j % C) * T, (j // C) * (T + 14)
+                sheet.paste(chk, (x, y))
+                try:
+                    im = Image.open(p).convert("RGBA"); im.thumbnail((T - 4, T - 4))
+                    sheet.paste(im, (x + (T - im.width) // 2, y + (T - im.height) // 2), im)
+                except Exception: pass
+                d.text((x + 2, y + T), p.stem[:20], fill=(255, 255, 255))
+            sheet.save(s.g / f"art/contact-sheet-{i // per + 1}.jpg", quality=80)
+
+    def run(s):
+        for step in (s.refill, s.plain, s.embedded, s.sheets, s.engine_sheets, s.unity, s.flash, s.others):
+            step()
+        if (s.g / "art").exists(): s.sheets_view()
+        s.rep["art_total"] = sum(s.rep["art"].values())
+        dl = s.g / "download.json"
+        if dl.exists():
+            d = json.loads(dl.read_text()); s.rep.update(game=d.get("game") or s.slug, made_with=d.get("made_with"), version=d.get("version") or d.get("build"))
+        (s.g / "assets.json").write_text(json.dumps(s.rep, indent=1, ensure_ascii=False))
+        return s.rep
+
+
+ZIP_OVER = 100          # a folder holding more files than this goes up as one .zip
+STORED = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp3", ".ogg", ".m4a", ".opus", ".webm", ".mp4", ".glb", ".zip", ".gz", ".br", ".unityweb", ".data", ".wasm", ".woff2"}
+RCLONE_FAST = ["--transfers", "16", "--checkers", "16", "--drive-chunk-size", "64M", "--fast-list", "-q"]
+
+
+def upload(slug, name, keep):
+    """Drive accepts only a few new files a second, so thousands of small files are what make uploads slow.
+    Every folder (art's subfolders counted one by one) with more than ZIP_OVER files goes up as one .zip;
+    contact sheets, assets.json, download.json and small folders stay loose so they can be browsed in Drive.
+    rclone checks each file's checksum as it uploads, so there is no second checking pass."""
+    import zipfile
+    g = OUT / slug; R = f"gdrive:Game Captures/{name}"; up = g / "_upload"
+    shutil.rmtree(up, ignore_errors=True); up.mkdir()
+    parts = [p for p in ("art", "sounds", "fonts", "models", "text-assets", "source-data", "store-page", "assets.json", "download.json") if (g / p).exists()]
+    units = []                                                          # (relative path, is folder)
+    for p in parts:
+        q = g / p
+        if q.is_file() or p != "art": units.append(p)
+        else: units += [str(c.relative_to(g)) for c in sorted(q.iterdir())]
+    zipped = []
+    for u in units:
+        q = g / u; dst = up / u; dst.parent.mkdir(parents=True, exist_ok=True)
+        files = [f for f in q.rglob("*") if f.is_file()] if q.is_dir() else [q]
+        if q.is_dir() and len(files) > ZIP_OVER:
+            with zipfile.ZipFile(str(dst) + ".zip", "w") as z:
+                for f in files:
+                    z.write(f, f.relative_to(q), compress_type=zipfile.ZIP_STORED if f.suffix.lower() in STORED else zipfile.ZIP_DEFLATED)
+            zipped.append(f"{u}.zip ({len(files)} files)")
+        else:
+            for f in files:
+                d = up / f.relative_to(g); d.parent.mkdir(parents=True, exist_ok=True); os.link(f, d)
+    if zipped:
+        (up / "ZIPPED.txt").write_text("These folders had too many small files to upload one by one, so each is one .zip; unzip it to use it:\n" + "\n".join(zipped) + "\n")
+    if subprocess.run(["rclone", "copy", str(up), R, *RCLONE_FAST]).returncode:
+        sys.exit("upload failed (Mac copy kept)")
+    shutil.rmtree(up)
+    pj = g / "progress.json"
+    if pj.exists():
+        o = json.loads(pj.read_text()); o["drive"] = f"Game Captures/{name}"; pj.write_text(json.dumps(o, indent=1))
+    if not keep:
+        for p in parts:
+            q = g / p; shutil.rmtree(q) if q.is_dir() else q.unlink()
+        (g / "ON-DRIVE.txt").write_text(f"Files are in Google Drive: Game Captures/{name}\n")
+    return R
+
+if __name__ == "__main__":
+    a = argparse.ArgumentParser(); a.add_argument("slug"); a.add_argument("--upload", action="store_true"); a.add_argument("--keep", action="store_true")
+    a.add_argument("--upload-only", action="store_true", help="upload what an earlier run unpacked, without unpacking again"); a = a.parse_args()
+    if a.upload_only: rep = json.loads((OUT / a.slug / "assets.json").read_text())
+    else:
+        rep = Pass(a.slug).run()
+        print(json.dumps({k: rep[k] for k in ("game", "made_with", "art_total", "art", "sounds", "fonts", "models", "text_assets")}, ensure_ascii=False))
+        print("sheets cut:", len(rep["sheets_cut"]), "| not unpacked:", rep["not_unpacked"][:6])
+    if a.upload or a.upload_only:
+        name = re.sub(" +", " ", re.sub(r'[\\/:*?"<>|]+', " ", str(rep["game"]))).strip()
+        print("uploaded to", upload(a.slug, name, a.keep))

@@ -1,0 +1,5 @@
+playwright
+pillow
+numpy
+UnityPy
+imageio-ffmpeg
