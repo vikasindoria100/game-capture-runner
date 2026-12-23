@@ -37,6 +37,25 @@ def safe(name):
     return re.sub(r"[^\w.\-]+", "_", name).strip("_")[:120] or "x"
 
 
+def fetch(url, referer=None, timeout=120):
+    """download one file as the game would get it. Some servers send a compressed copy (brotli/gzip) even when not asked;
+    undo that so the saved file is the real one. A file that is itself .br/.gz (Unity builds) keeps its own compression."""
+    import urllib.request
+    from urllib.parse import urlparse, quote, unquote
+    u = urlparse(url); url = u._replace(path=quote(unquote(u.path))).geturl()
+    h = {"User-Agent": "capture-game/1.0", "Accept-Encoding": "identity"}
+    if referer: h["Referer"] = referer
+    r = urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout)
+    data = r.read(); enc = (r.headers.get("Content-Encoding") or "").lower()
+    if enc == "br": data = __import__("brotli").decompress(data)
+    elif enc in ("gzip", "x-gzip"): data = __import__("gzip").decompress(data)
+    elif not enc and url.lower().endswith((".json", ".js", ".html", ".txt", ".xml")) and data[:1] not in (b"{", b"[", b"<", b"/", b"v", b"f", b"(", b"!", b"\""):
+        for undo in (lambda b: __import__("brotli").decompress(b), lambda b: __import__("gzip").decompress(b)):
+            try: data = undo(data); break
+            except Exception: pass
+    return data
+
+
 class Pass:
     def __init__(s, slug):
         s.slug = slug; s.g = OUT / slug; s.src = s.g / "source-data"
@@ -91,7 +110,7 @@ class Pass:
         walk(cfg)
         def get(url):
             u = urlparse(url); safe_url = u._replace(path=quote(unquote(u.path))).geturl()
-            return urllib.request.urlopen(urllib.request.Request(safe_url, headers={"User-Agent": "capture-game/1.0"}), timeout=600).read()
+            return fetch(url, timeout=600)
         def dest(url):
             parts = [x for x in unquote(urlparse(url).path).split("/") if x]
             if parts and parts[0] == s.slug: parts = parts[2:] if len(parts) > 2 else parts[1:]
@@ -128,8 +147,7 @@ class Pass:
             url = info.get("url") if isinstance(info, dict) else None
             if not url: continue
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "capture-game/1.0", "Referer": base + "index.html"})
-                data = urllib.request.urlopen(req, timeout=60).read()
+                data = fetch(url, referer=base + "index.html", timeout=60)
                 if data: f.write_bytes(data); s.rep.setdefault("refilled", []).append(rel)
             except Exception as e: s.rep["notes"].append(f"{rel}: empty download, fetch again failed ({e})")
         # Flash games run in Ruffle, which may not have loaded the .swf when get_game.py stopped
@@ -137,7 +155,7 @@ class Pass:
             for h in s.src.rglob("*.htm*"):
                 for url in set(re.findall(r'https?://[^"\'\s]+?\.swf', h.read_text(errors="ignore"))):
                     try:
-                        data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "capture-game/1.0"}), timeout=120).read()
+                        data = fetch(url)
                         (s.src / Path(url).name).write_bytes(data); s.rep.setdefault("refilled", []).append(Path(url).name)
                     except Exception as e: s.rep["notes"].append(f"{url}: fetch failed ({e})")
         n_empty = sum(1 for x in s.rep.get("refilled", []) if not x.endswith(".swf")) - len(s.rep.get("_from_page", []))
@@ -201,7 +219,7 @@ class Pass:
         if not url: return None
         dst = near.parent / name
         try:
-            data = urllib.request.urlopen(urllib.request.Request(urljoin(url, name), headers={"User-Agent": "capture-game/1.0"}), timeout=60).read()
+            data = fetch(urljoin(url, name), timeout=60)
         except Exception: return None
         if not data: return None
         dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(data)
