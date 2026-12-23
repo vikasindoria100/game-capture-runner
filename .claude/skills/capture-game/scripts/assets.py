@@ -398,17 +398,36 @@ class Pass:
             import UnityPy
         except ImportError:
             s.rep["not_unpacked"].append("Unity files found but UnityPy is not installed"); return
+        import struct
+        def inner(b):
+            """a Unity web build's .data is a container (UnityWebData1.0) of many files; open each on its own,
+            so one file newer than UnityPy can read does not lose the rest"""
+            if not b.startswith(b"UnityWebData1.0"): return [b]
+            hs = struct.unpack_from("<I", b, 16)[0]; p = 20; out = []
+            while p < hs:
+                off, size, nl = struct.unpack_from("<III", b, p); p += 12 + nl; out.append(b[off:off + size])
+            return out
         for f in cands:
-            data = f.read_bytes()
+            data = f.read_bytes(); envs = []; failed = 0
             for dec in (lambda b: b, lambda b: __import__("brotli").decompress(b), lambda b: __import__("gzip").decompress(b)):
+                try: raw = dec(data)
+                except Exception: continue
                 try:
-                    env = UnityPy.load(dec(data))
-                    if env.objects: break
-                except Exception: env = None
-            if not env or not env.objects:
+                    env = UnityPy.load(raw)
+                    if env.objects: envs = [env]; break
+                except Exception: pass
+                if raw.startswith(b"UnityWebData1.0"):
+                    for part in inner(raw):
+                        try:
+                            e = UnityPy.load(part)
+                            if e.objects: envs.append(e)
+                        except Exception: failed += 1
+                    if envs: break
+            if not envs:
                 s.rep["not_unpacked"].append(f"{f.name}: Unity file could not be opened"); continue
+            if failed: s.rep["not_unpacked"].append(f"{f.name}: {failed} files inside could not be opened (often a Unity version newer than UnityPy reads)")
             n = 0
-            for o in env.objects:
+            for o in (o for e in envs for o in e.objects):
                 t = o.type.name
                 try:
                     if t in ("Sprite", "Texture2D"):
