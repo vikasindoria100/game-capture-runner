@@ -40,6 +40,7 @@ jobs:
     env:
       GAME: ${{ matrix.game }}
       FFDEC_JAR: /home/runner/ffdec/ffdec-cli.jar
+      VGMSTREAM_CLI: /home/runner/vgmstream/vgmstream-cli
       S: .claude/skills/capture-game/scripts
     steps:
       - uses: actions/checkout@v5
@@ -66,6 +67,15 @@ jobs:
           key: ffdec-26.6.0
       - run: |
           [ -f ~/ffdec/ffdec-cli.jar ] || { curl -sSL -o /tmp/ffdec.zip https://github.com/jindrapetrik/jpexs-decompiler/releases/download/version26.6.0/ffdec_26.6.0.zip && unzip -q /tmp/ffdec.zip -d ~/ffdec; }
+
+      - name: FMOD sound bank decoder (vgmstream)
+        uses: actions/cache@v4
+        with:
+          path: ~/vgmstream
+          key: vgmstream-r2168
+      - run: |
+          [ -x ~/vgmstream/vgmstream-cli ] || { curl -sSL -o /tmp/vgm.zip https://github.com/vgmstream/vgmstream/releases/download/r2168/vgmstream-linux.zip && unzip -q -o /tmp/vgm.zip -d ~/vgmstream && chmod +x ~/vgmstream/vgmstream-cli; }
+          ~/vgmstream/vgmstream-cli -h > /dev/null 2>&1 || ~/vgmstream/vgmstream-cli 2>&1 | head -2
 
       - name: rclone
         env:

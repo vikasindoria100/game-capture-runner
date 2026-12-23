@@ -9,6 +9,7 @@ Reads output/game-capture/SLUG/source-data/ and writes, in the same game folder:
   art/flash/            Flash pictures, shapes (SVG) and sprites
   art/embedded/         pictures written inside the code as base64
   sounds/  fonts/  models/  text-assets/
+  sounds/fmod-BANK/     sounds unpacked from FMOD sound banks (needs vgmstream-cli)
   art/contact-sheet-N.jpg   every picture at a glance, on a checked background
   assets.json           what was found, where it came from, and what could not be unpacked
 --upload  copies the results, the game's files and the store page to gdrive:Game Captures/<Game name>/ (folders of more than 100 files go up as one .zip each,
@@ -381,6 +382,23 @@ class Pass:
             shutil.rmtree(s.g / "_ffdec", ignore_errors=True)
 
     # ---------- other engines ----------
+    # ---------- FMOD sound banks (many Unity games keep their sounds here, not in Unity's own files) ----------
+    def fmod(s):
+        banks = [f for f in s.files() if f.suffix.lower() in (".bank", ".fsb") and not f.name.lower().endswith(".strings.bank")]
+        if not banks: return
+        exe = os.environ.get("VGMSTREAM_CLI") or shutil.which("vgmstream-cli")
+        if not exe:
+            s.rep["not_unpacked"].append(f"{len(banks)} FMOD sound banks: vgmstream-cli is not installed"); return
+        import tempfile
+        for b in banks:
+            with tempfile.TemporaryDirectory() as tmp:
+                r = subprocess.run([exe, "-S", "0", "-o", f"{tmp}/?n.wav", str(b)], capture_output=True, text=True, timeout=1800)
+                outs = sorted(Path(tmp).glob("*.wav"))
+                if not outs:
+                    s.rep["not_unpacked"].append(f"{b.name}: FMOD bank, no sounds came out ({(r.stderr or r.stdout).strip()[-80:]})"); continue
+                for w in outs: s.put(w.read_bytes(), f"sounds/fmod-{safe(b.stem)}/{safe(w.name)}", "sounds")
+                s.rep["notes"].append(f"{b.name}: {len(outs)} sounds out of an FMOD bank, saved as .wav with the names the game gives them")
+
     def others(s):
         for f in s.files():
             if f.suffix.lower() == ".pck": s.rep["not_unpacked"].append(f"{f.name}: Godot pack; needs GDRE Tools")
@@ -411,7 +429,7 @@ class Pass:
             sheet.save(s.g / f"art/contact-sheet-{i // per + 1}.jpg", quality=80)
 
     def run(s):
-        for step in (s.refill, s.plain, s.embedded, s.sheets, s.engine_sheets, s.unity, s.flash, s.others):
+        for step in (s.refill, s.plain, s.embedded, s.sheets, s.engine_sheets, s.unity, s.fmod, s.flash, s.others):
             step()
         if (s.g / "art").exists(): s.sheets_view()
         s.rep["art_total"] = sum(s.rep["art"].values())
@@ -473,7 +491,7 @@ if __name__ == "__main__":
     if a.upload_only: rep = json.loads((OUT / a.slug / "assets.json").read_text())
     else:
         rep = Pass(a.slug).run()
-        print(json.dumps({k: rep[k] for k in ("game", "made_with", "art_total", "art", "sounds", "fonts", "models", "text_assets")}, ensure_ascii=False))
+        print(json.dumps({k: rep.get(k) for k in ("game", "made_with", "art_total", "art", "sounds", "fonts", "models", "text_assets")}, ensure_ascii=False))
         print("sheets cut:", len(rep["sheets_cut"]), "| not unpacked:", rep["not_unpacked"][:6])
     if a.upload or a.upload_only:
         name = re.sub(" +", " ", re.sub(r'[\\/:*?"<>|]+', " ", str(rep["game"]))).strip()
