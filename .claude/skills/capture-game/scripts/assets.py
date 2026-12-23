@@ -38,7 +38,9 @@ def safe(name):
 class Pass:
     def __init__(s, slug):
         s.slug = slug; s.g = OUT / slug; s.src = s.g / "source-data"
-        if not s.src.is_dir(): sys.exit(f"No {s.src}. Run get_game.py first.")
+        if not s.src.is_dir():
+            if not (s.g / "store-page").is_dir(): sys.exit(f"No {s.src}. Run get_game.py first.")
+            s.src.mkdir()
         s.rep = dict(game=slug, from_files=0, art={}, sounds=0, fonts=0, models=0, text_assets=0, sheets_cut=[], not_unpacked=[], notes=[])
         s.seen = set()
 
@@ -61,6 +63,53 @@ class Pass:
 
     def files(s):
         return [f for f in s.src.rglob("*") if f.is_file()]
+
+    # ---------- the game's file list from CrazyGames' own page ----------
+    def loader_files(s):
+        """CrazyGames' page lists a Unity game's files in "loaderConfig" (Unity 5.6: a module .json that lists the rest).
+        get_game.py sometimes gets none of them (bridge-race: "The game loaded no files"; old Unity 5.6: only the loader).
+        Fetch every listed file that is missing."""
+        import urllib.request
+        from urllib.parse import urljoin, urlparse, unquote, quote
+        cfg = None
+        for pg in (s.g / "store-page" / "next-data.json", s.g / "store-page" / "page.html"):
+            if not pg.exists(): continue
+            txt = pg.read_text(errors="ignore"); i = re.search(r'"loaderConfig"\s*:\s*\{', txt)
+            if not i: continue
+            try: cfg = json.JSONDecoder().raw_decode(txt[i.end() - 1:])[0]; break
+            except Exception: continue
+        if not isinstance(cfg, dict): return
+        urls = []
+        def walk(x):
+            if isinstance(x, dict): [walk(v) for v in x.values()]
+            elif isinstance(x, list): [walk(v) for v in x]
+            elif isinstance(x, str) and re.match(r"https?://", x): urls.append(x)
+        walk(cfg)
+        def get(url):
+            u = urlparse(url); safe_url = u._replace(path=quote(unquote(u.path))).geturl()
+            return urllib.request.urlopen(urllib.request.Request(safe_url, headers={"User-Agent": "capture-game/1.0"}), timeout=600).read()
+        def dest(url):
+            parts = [x for x in unquote(urlparse(url).path).split("/") if x]
+            if parts and parts[0] == s.slug: parts = parts[2:] if len(parts) > 2 else parts[1:]
+            return s.src.joinpath(*parts) if parts else None
+        have = {f.name for f in s.files() if f.stat().st_size}
+        todo = list(urls)
+        while todo:
+            url = todo.pop(0); d = dest(url)
+            if d is None or "/unityloaders/" in url: continue
+            if d.name in have:
+                data = None
+            else:
+                try: data = get(url)
+                except Exception as e: s.rep["notes"].append(f"{d.name}: listed by CrazyGames' page, fetch failed ({e})"); continue
+                d.parent.mkdir(parents=True, exist_ok=True); d.write_bytes(data); have.add(d.name)
+                s.rep.setdefault("refilled", []).append(str(d.relative_to(s.src))); s.rep.setdefault("_from_page", []).append(d.name)
+            if d.suffix.lower() == ".json" and "moduleJsonUrl" in json.dumps(cfg):
+                try:
+                    m = json.loads(data or d.read_bytes())
+                    todo += [urljoin(url, v) for k, v in m.items() if isinstance(v, str) and k.lower().endswith("url")]
+                except Exception: pass
+        if s.rep.get("refilled"): s.rep["notes"].append(f"fetched {len(s.rep['refilled'])} files listed on CrazyGames' page that the browser download missed")
 
     # ---------- empty downloads ----------
     def refill(s):
@@ -87,7 +136,8 @@ class Pass:
                         data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "capture-game/1.0"}), timeout=120).read()
                         (s.src / Path(url).name).write_bytes(data); s.rep.setdefault("refilled", []).append(Path(url).name)
                     except Exception as e: s.rep["notes"].append(f"{url}: fetch failed ({e})")
-        if s.rep.get("refilled"): s.rep["notes"].append(f"{len(s.rep['refilled'])} files were saved empty by get_game.py and fetched again")
+        n_empty = sum(1 for x in s.rep.get("refilled", []) if not x.endswith(".swf")) - len(s.rep.get("_from_page", []))
+        if n_empty > 0: s.rep["notes"].append(f"{n_empty} files were saved empty by get_game.py and fetched again")
 
     # ---------- plain files ----------
     def real_names(s):
@@ -319,7 +369,8 @@ class Pass:
 
     # ---------- Unity ----------
     def unity(s):
-        cands = [f for f in s.files() if re.search(r"\.(data|unityweb|bundle|assets|unity3d)(\.br|\.gz)?$|\.data\.unityweb$", f.name, re.I)]
+        cands = [f for f in s.files() if re.search(r"\.(data|unityweb|bundle|assets|unity3d)(\.br|\.gz)?$|\.data\.unityweb$", f.name, re.I)
+                 and not re.search(r"\.(asm\.(code|memory|framework)|wasm\.(code|framework))\.unityweb$", f.name, re.I)]
         if not cands: return
         try:
             import UnityPy
@@ -368,10 +419,14 @@ class Pass:
         if not FFDEC.exists(): s.rep["not_unpacked"].append("Flash .swf found but the JPEXS unpacker (~/game-tools/ffdec/ffdec-cli.jar, with Java from brew openjdk) is not installed"); return
         for f in swfs:
             tmp = s.g / "_ffdec" / safe(f.stem)
-            r = subprocess.run([JAVA, "-jar", str(FFDEC), "-format", "shape:svg,morphshape:svg,sprite:png,image:png_gif_jpeg,sound:mp3_wav,font:ttf,text:plain",
-                                "-export", "image,shape,sprite,sound,font,text", str(tmp), str(f)], capture_output=True, text=True, timeout=1800,
-                               env={**os.environ, "PATH": (str(Path(JAVA).parent) + ":" if os.path.isabs(JAVA) else "") + os.environ.get("PATH", "")})
-            if not tmp.exists(): s.rep["not_unpacked"].append(f"{f.name}: JPEXS failed: {(r.stderr or r.stdout)[-200:]}"); continue
+            env = {**os.environ, "PATH": (str(Path(JAVA).parent) + ":" if os.path.isabs(JAVA) else "") + os.environ.get("PATH", "")}
+            fmt = "shape:svg,morphshape:svg,sprite:png,image:png_gif_jpeg,sound:mp3_wav,font:ttf,text:plain"
+            # everything but animation frames first (quick); then every frame of every sprite, which can take an hour on big games
+            for what, limit in (("image,shape,sound,font,text", 1800), ("sprite", 5400)):
+                try: r = subprocess.run([JAVA, "-jar", str(FFDEC), "-format", fmt, "-export", what, str(tmp), str(f)], capture_output=True, text=True, timeout=limit, env=env)
+                except subprocess.TimeoutExpired:
+                    r = None; s.rep["not_unpacked"].append(f"{f.name}: JPEXS stopped after {limit // 60} min while exporting {what}; what it wrote before that is kept")
+            if not tmp.exists(): s.rep["not_unpacked"].append(f"{f.name}: JPEXS failed: {((r.stderr or r.stdout) if r else '')[-200:]}"); continue
             for p in tmp.rglob("*"):
                 if not p.is_file(): continue
                 part = p.relative_to(tmp).parts[0]; ext = p.suffix.lower(); rel = safe("__".join(p.relative_to(tmp).parts[1:]))
@@ -381,7 +436,6 @@ class Pass:
                 elif ext == ".txt": s.put(p.read_bytes(), f"text-assets/{safe(f.stem)}__{rel}", "text_assets")
             shutil.rmtree(s.g / "_ffdec", ignore_errors=True)
 
-    # ---------- other engines ----------
     # ---------- FMOD sound banks (many Unity games keep their sounds here, not in Unity's own files) ----------
     def fmod(s):
         banks = [f for f in s.files() if f.suffix.lower() in (".bank", ".fsb") and not f.name.lower().endswith(".strings.bank")]
@@ -399,6 +453,7 @@ class Pass:
                 for w in outs: s.put(w.read_bytes(), f"sounds/fmod-{safe(b.stem)}/{safe(w.name)}", "sounds")
                 s.rep["notes"].append(f"{b.name}: {len(outs)} sounds out of an FMOD bank, saved as .wav with the names the game gives them")
 
+    # ---------- other engines ----------
     def others(s):
         for f in s.files():
             if f.suffix.lower() == ".pck": s.rep["not_unpacked"].append(f"{f.name}: Godot pack; needs GDRE Tools")
@@ -429,13 +484,20 @@ class Pass:
             sheet.save(s.g / f"art/contact-sheet-{i // per + 1}.jpg", quality=80)
 
     def run(s):
-        for step in (s.refill, s.plain, s.embedded, s.sheets, s.engine_sheets, s.unity, s.fmod, s.flash, s.others):
+        for step in (s.loader_files, s.refill, s.plain, s.embedded, s.sheets, s.engine_sheets, s.unity, s.fmod, s.flash, s.others):
             step()
         if (s.g / "art").exists(): s.sheets_view()
         s.rep["art_total"] = sum(s.rep["art"].values())
         dl = s.g / "download.json"
         if dl.exists():
             d = json.loads(dl.read_text()); s.rep.update(game=d.get("game") or s.slug, made_with=d.get("made_with"), version=d.get("version") or d.get("build"))
+        else:
+            nd = s.g / "store-page" / "next-data.json"
+            txt = nd.read_text(errors="ignore") if nd.exists() else ""
+            nm = re.search(r'"name"\s*:\s*"([^"]+)"[^{}]*"slug"\s*:\s*"' + re.escape(s.slug) + '"', txt) or re.search(r'"slug"\s*:\s*"' + re.escape(s.slug) + r'"[^{}]*"name"\s*:\s*"([^"]+)"', txt)
+            lt = re.search(r'"loaderTypeLabel"\s*:\s*"([^"]+)"', txt)
+            s.rep.update(game=nm.group(1) if nm else s.slug, made_with=lt.group(1) if lt else None)
+        s.rep.pop("_from_page", None)
         (s.g / "assets.json").write_text(json.dumps(s.rep, indent=1, ensure_ascii=False))
         return s.rep
 
