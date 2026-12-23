@@ -133,7 +133,26 @@ class Pass:
     def find_image(s, near, name):
         for c in [near.parent / name, *s.src.rglob(Path(name).name)]:
             if c.is_file(): return c
-        return None
+        return s.fetch_beside(near, name)
+
+    def fetch_beside(s, near, name):
+        """a sheet map names a picture the game had not loaded yet: fetch it from the same folder on the game's server"""
+        dl = s.g / "download.json"
+        if not dl.exists() or not name: return None
+        import urllib.request
+        from urllib.parse import urljoin
+        info = (json.loads(dl.read_text()).get("files") or {}).get(str(near.relative_to(s.src)))
+        url = info.get("url") if isinstance(info, dict) else None
+        if not url: return None
+        dst = near.parent / name
+        try:
+            data = urllib.request.urlopen(urllib.request.Request(urljoin(url, name), headers={"User-Agent": "capture-game/1.0"}), timeout=60).read()
+        except Exception: return None
+        if not data: return None
+        dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(data)
+        s.rep.setdefault("refilled", []).append(str(dst.relative_to(s.src)))
+        if dst.suffix.lower() in IMG: s.put(data, f"art/files/{safe(str(dst.relative_to(s.src)).replace('/', '__'))}", "art")
+        return dst
 
     def cut(s, img, frames, sheet):
         """frames: list of dict(name,x,y,w,h,rot,ox,oy,sw,sh)"""

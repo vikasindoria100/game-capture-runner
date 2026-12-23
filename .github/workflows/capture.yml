@@ -42,14 +42,14 @@ jobs:
       FFDEC_JAR: /home/runner/ffdec/ffdec-cli.jar
       S: .claude/skills/capture-game/scripts
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
