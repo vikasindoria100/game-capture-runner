@@ -3,3 +3,6 @@ pillow
 numpy
 UnityPy
 imageio-ffmpeg
+lz4
+zstandard
+brotli

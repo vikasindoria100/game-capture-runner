@@ -10,6 +10,8 @@ Reads output/game-capture/SLUG/source-data/ and writes, in the same game folder:
   art/embedded/         pictures written inside the code as base64
   sounds/  fonts/  models/  text-assets/
   sounds/fmod-BANK/     sounds unpacked from FMOD sound banks (needs vgmstream-cli)
+  defold-files/         every file inside a Defold archive, by its real path where it can be worked out
+  godot-files/          every file inside a Godot .pck, by its real path (scenes, compiled scripts, resources); pictures, sounds and fonts also go to art/, sounds/, fonts/
   art/contact-sheet-N.jpg   every picture at a glance, on a checked background
   assets.json           what was found, where it came from, and what could not be unpacked
 --upload  copies the results, the game's files and the store page to gdrive:Game Captures/<Game name>/ (folders of more than 100 files go up as one .zip each,
@@ -44,15 +46,17 @@ class Pass:
         s.rep = dict(game=slug, from_files=0, art={}, sounds=0, fonts=0, models=0, text_assets=0, sheets_cut=[], not_unpacked=[], notes=[])
         s.seen = set()
 
-    def put(s, data, rel, kind):
-        """write bytes once per unique content"""
+    def put(s, data, rel, kind, dedupe=True):
+        """write bytes once per unique content (dedupe=False: raw copies of an engine's files, which may repeat what art/ or sounds/ hold)"""
         h = hashlib.sha1(data).hexdigest()
-        if h in s.seen: return None
-        s.seen.add(h); p = s.g / rel; p.parent.mkdir(parents=True, exist_ok=True)
+        if dedupe and h in s.seen: return None
+        if dedupe: s.seen.add(h)
+        p = s.g / rel; p.parent.mkdir(parents=True, exist_ok=True)
         if p.exists(): p = p.with_name(p.stem + "-" + h[:6] + p.suffix)
         p.write_bytes(data)
         if kind == "art": k = rel.split("/")[1]; s.rep["art"][k] = s.rep["art"].get(k, 0) + 1
         elif kind in ("sounds", "fonts", "models", "text_assets"): s.rep[kind] += 1
+        else: s.rep[kind] = s.rep.get(kind, 0) + 1
         return p
 
     @staticmethod
@@ -221,7 +225,7 @@ class Pass:
                 full = Image.new("RGBA", (sw, sh), (0, 0, 0, 0)); full.paste(piece, (int(fr.get("ox", 0)), int(fr.get("oy", 0)))); piece = full
             b = io.BytesIO(); piece.save(b, "PNG")
             if s.put(b.getvalue(), f"{d}/{safe(fr['name'].rsplit('.',1)[0] if fr['name'].lower().endswith(('.png','.jpg','.webp')) else fr['name'])}.png", "art"): k += 1
-        if k: s.rep["sheets_cut"].append(dict(sheet=sheet, image=str(img.relative_to(s.src)), pieces=k))
+        if k: s.rep["sheets_cut"].append(dict(sheet=sheet, image=str(img.relative_to(s.src)) if s.src in img.parents else sheet, pieces=k))
         return k
 
     def sheets(s):
@@ -436,6 +440,271 @@ class Pass:
                 elif ext == ".txt": s.put(p.read_bytes(), f"text-assets/{safe(f.stem)}__{rel}", "text_assets")
             shutil.rmtree(s.g / "_ffdec", ignore_errors=True)
 
+    # ---------- Godot (.pck) ----------
+    @staticmethod
+    def _ogg_crc(data):
+        crc = 0
+        for byte in data:
+            crc ^= byte << 24
+            for _ in range(8): crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+        return crc
+
+    def _ogg_from_pages(s, pages, granules):
+        """Godot 4 keeps Ogg Vorbis as packets grouped by page plus each page's granule position: write them back as a real .ogg"""
+        import struct
+        out = bytearray(); serial = 0x47445043
+        for n, (pk, gp) in enumerate(zip(pages, granules)):
+            seg = []
+            for p in pk: seg += [255] * (len(p) // 255) + [len(p) % 255]
+            flags = (2 if n == 0 else 0) | (4 if n == len(pages) - 1 else 0)
+            head = b"OggS" + bytes([0, flags]) + struct.pack("<qIII", gp, serial, n, 0) + bytes([len(seg)]) + bytes(seg)
+            page = bytearray(head + b"".join(pk))
+            page[22:26] = struct.pack("<I", s._ogg_crc(page)); out += page
+        return bytes(out)
+
+    def _godot4_ogg(s, d):
+        import struct
+        i = d.find(b"\x01vorbis")
+        if i < 24: return None
+        p = i - 24
+        t, npages = struct.unpack_from("<II", d, p); p += 8
+        pages = []
+        for _ in range(npages):
+            t, cnt = struct.unpack_from("<II", d, p); p += 8; pk = []
+            for _ in range(cnt):
+                t2, ln = struct.unpack_from("<II", d, p); p += 8; pk.append(d[p:p + ln]); p += ln + (-ln % 4)
+            pages.append(pk)
+        t, cnt = struct.unpack_from("<II", d, p)
+        if cnt != npages: p += 4; t, cnt = struct.unpack_from("<II", d, p)    # skip the property-name index before granule_positions
+        p += 8
+        if cnt != npages: return None
+        gran = list(struct.unpack_from(f"<{cnt}q", d, p))
+        return s._ogg_from_pages(pages, gran)
+
+    @staticmethod
+    def _rscc(d):
+        """Godot compressed resource: RSCC, mode, block size, total size, block sizes, blocks"""
+        import struct, zlib
+        mode, bs, total = struct.unpack_from("<III", d, 4); nb = total // bs + 1
+        sizes = struct.unpack_from(f"<{nb}I", d, 16); p = 16 + 4 * nb; out = bytearray()
+        for sz in sizes:
+            blk = d[p:p + sz]; p += sz
+            if mode == 2: import zstandard; out += zstandard.ZstdDecompressor().decompress(blk, max_output_size=bs)
+            elif mode == 1: out += zlib.decompress(blk, -15) if blk[:1] != b"\x78" else zlib.decompress(blk)
+            elif mode == 3: out += zlib.decompress(blk, 31)
+            elif mode == 4: out += __import__("brotli").decompress(blk)
+            else: raise ValueError(f"compression mode {mode}")
+        return bytes(out[:total])
+
+    def godot(s):
+        import struct, gzip
+        for f in s.files():
+            if f.suffix.lower() != ".pck": continue
+            b = f.read_bytes()
+            if b[:2] == b"\x1f\x8b": b = gzip.decompress(b)
+            if b[:4] != b"GDPC":
+                j = b.rfind(b"GDPC")                      # a pack can sit at the end of an executable
+                if j < 0: s.rep["not_unpacked"].append(f"{f.name}: not a Godot pack"); continue
+                b = b[j:]
+            ver, major, minor, patch = struct.unpack_from("<IIII", b, 4)
+            if ver >= 2:
+                flags, base = struct.unpack_from("<IQ", b, 20); p = 32 + 64
+                if flags & 1: s.rep["not_unpacked"].append(f"{f.name}: Godot pack is encrypted"); continue
+            else: flags, base, p = 0, 0, 16 + 64
+            n = struct.unpack_from("<I", b, p)[0]; p += 4; ents = []
+            for _ in range(n):
+                ln = struct.unpack_from("<I", b, p)[0]; p += 4; path = b[p:p + ln].rstrip(b"\0").decode("utf-8", "replace"); p += ln
+                off, size = struct.unpack_from("<QQ", b, p); p += 32
+                if ver >= 2: p += 4
+                ents.append((path, off + base, size))
+            s.rep["notes"].append(f"{f.name}: Godot {major}.{minor}.{patch} pack, {n} files (all saved in godot-files/)")
+            pics = snd = fonts = 0
+            for path, off, size in ents:
+                d = b[off:off + size]; rel = path.replace("res://", "").lstrip("/")
+                s.put(d, f"godot-files/{rel}", "godot_files", dedupe=False)
+                stem = re.sub(r"(\.\w+)?-[0-9a-f]{32}$", "", Path(rel).stem)      # "Bomb.webp-d801…" -> "Bomb"
+                ext = Path(rel).suffix.lower()
+                try:
+                    if ext in (".ctex", ".stex", ".tex"):
+                        for m in re.finditer(rb"RIFF(....)WEBP|\x89PNG\r\n\x1a\n|\xff\xd8\xff", d):
+                            if m.group(0).startswith(b"RIFF"):
+                                img = d[m.start():m.start() + 8 + struct.unpack("<I", m.group(1))[0]]; e = ".webp"
+                            elif m.group(0).startswith(b"\x89PNG"):
+                                img = d[m.start():d.find(b"IEND", m.start()) + 8]; e = ".png"
+                            else: img = d[m.start():d.find(b"\xff\xd9", m.start()) + 2]; e = ".jpg"
+                            if s.put(img, f"art/godot/{safe(stem)}{e}", "art"): pics += 1
+                            break                                   # the first one is the full size; the rest are smaller mipmaps
+                    elif ext == ".oggvorbisstr":
+                        ogg = s._godot4_ogg(d)
+                        if ogg and s.put(ogg, f"sounds/{safe(stem)}.ogg", "sounds"): snd += 1
+                    elif ext in (".oggstr", ".mp3str") or (ext == ".res" and (b"OggS" in d or b"ID3" in d[:2000])):
+                        i = d.find(b"OggS") if b"OggS" in d else d.find(b"ID3")
+                        if i >= 0 and s.put(d[i:], f"sounds/{safe(stem)}{'.ogg' if d[i:i+4] == b'OggS' else '.mp3'}", "sounds"): snd += 1
+                    elif ext == ".sample" or (b"RIFF" in d[:64] and b"WAVE" in d[:64]):
+                        i = d.find(b"RIFF")
+                        if i >= 0 and d[i + 8:i + 12] == b"WAVE" and s.put(d[i:], f"sounds/{safe(stem)}.wav", "sounds"): snd += 1
+                    elif ext == ".fontdata" or ext in (".ttf", ".otf"):
+                        dd = s._rscc(d) if d[:4] == b"RSCC" else d
+                        # the font file is stored as a byte array: type 31, length, then the font itself
+                        for m in re.finditer(rb"\x1f\x00\x00\x00(....)(\x00\x01\x00\x00|OTTO|true|wOFF|wOF2)", dd, re.S):
+                            ln = struct.unpack("<I", m.group(1))[0]
+                            if 100 < ln <= len(dd) - m.start(2):
+                                e = {b"OTTO": ".otf", b"wOFF": ".woff", b"wOF2": ".woff2"}.get(m.group(2), ".ttf")
+                                if s.put(dd[m.start(2):m.start(2) + ln], f"fonts/{safe(stem)}{e}", "fonts"): fonts += 1
+                                break
+                except Exception as e:
+                    s.rep["notes"].append(f"{rel}: not unpacked ({str(e)[:60]})")
+            s.rep["notes"].append(f"Godot: {pics} pictures, {snd} sounds, {fonts} fonts taken out of the pack's files")
+
+    # ---------- Defold (game.arci + game.arcd + game.dmanifest) ----------
+    @staticmethod
+    def _pb(buf):
+        """minimal protobuf reader: [(field, wiretype, value)]"""
+        i = 0; out = []
+        def var():
+            nonlocal i; r = sh = 0
+            while True:
+                b = buf[i]; i += 1; r |= (b & 0x7f) << sh; sh += 7
+                if b < 0x80: return r
+        while i < len(buf):
+            k = var(); f, w = k >> 3, k & 7
+            if w == 0: out.append((f, w, var()))
+            elif w == 2: l = var(); out.append((f, w, buf[i:i + l])); i += l
+            elif w == 1: out.append((f, w, buf[i:i + 8])); i += 8
+            elif w == 5: out.append((f, w, buf[i:i + 4])); i += 4
+            else: raise ValueError(f"wire type {w}")
+            if i > len(buf): raise ValueError("past the end")
+        return out
+
+    @staticmethod
+    def _defold_hash(data):
+        """Defold's dmHashString64 (incremental MurmurHash64A): how it names files once release builds drop the names"""
+        M = 0xFFFFFFFFFFFFFFFF; m = 0xc6a4a7935bd1e995
+        def mix(h, k):
+            k = (k * m) & M; k ^= k >> 47; k = (k * m) & M; h = (h * m) & M; return h ^ k
+        h = 0; n = len(data) // 8
+        for i in range(n): h = mix(h, int.from_bytes(data[8 * i:8 * i + 8], "little"))
+        h = mix(h, int.from_bytes(data[8 * n:], "little")); h = mix(h, len(data))
+        h ^= h >> 47; h = (h * m) & M; return h ^ (h >> 47)
+
+    def _defold_texture(s, d):
+        """.texturec -> PIL image of the full-size picture, or a reason it could not be read"""
+        import struct
+        P = s._pb
+        L = struct.unpack_from("<I", d)[0]
+        if 0 < L < len(d) and d[4:5] == b"\x0a":                 # newer: header length, header, then the pixels
+            img = dict(); offs = []; sizes = []
+            for f, w, v in P(P(d[4:4 + L])[0][2]):
+                if f == 8: offs.append(v)
+                elif f == 9: sizes.append(v)
+                elif f not in img: img[f] = v
+            W, H, fmt, comp = img.get(1), img.get(2), img.get(7, 2), img.get(10, 0)
+            body = d[4 + L:]; raw = body[(offs or [0])[0]:(offs or [0])[0] + (sizes or [len(body)])[0]]
+        else:                                                    # older: everything in one protobuf
+            img = {}
+            for f, w, v in P(P(d)[0][2]):
+                if f not in img: img[f] = v
+            W, H, fmt, comp, raw = img.get(1), img.get(2), img.get(5, 2), img.get(9, 0), img.get(8, b"")
+        up = Image.FLIP_TOP_BOTTOM                               # Defold stores pictures bottom row first, as the graphics card reads them
+        if comp in (1, 2) or raw[:4] == b"RIFF": return Image.open(io.BytesIO(raw)).convert("RGBA").transpose(up)
+        if comp in (3, 4): return f"Basis-compressed texture ({W}x{H})"
+        mode = {0: ("L", 1), 1: ("RGB", 3), 2: ("RGBA", 4)}.get(fmt)
+        if not mode: return f"GPU-compressed texture format {fmt} ({W}x{H})"
+        if len(raw) < W * H * mode[1]: return f"texture data shorter than {W}x{H}"
+        return Image.frombytes(mode[0], (W, H), raw[:W * H * mode[1]]).convert("RGBA").transpose(up)
+
+    def defold(s):
+        import struct
+        P = s._pb
+        idx = next((f for f in s.files() if re.fullmatch(r"game\d*\.arci", f.name)), None)
+        if not idx: return
+        folder = idx.parent; listing = folder / "archive_files.json"
+        def whole(name):                                         # the loader may split a file into pieces
+            if listing.exists():
+                for c in json.loads(listing.read_text()).get("content", []):
+                    if c.get("name") == name:
+                        return b"".join((folder / p["name"]).read_bytes() for p in sorted(c["pieces"], key=lambda p: p["offset"]))
+            f = folder / name
+            return f.read_bytes() if f.exists() else b""
+        arci, arcd, man = whole("game.arci") or idx.read_bytes(), whole("game.arcd"), whole("game.dmanifest")
+        if not arcd: s.rep["not_unpacked"].append("Defold archive: game.arcd not downloaded"); return
+        import lz4.block
+        ver, _, _, n, eoff, hoff, hlen = struct.unpack_from(">IIQIIII", arci)
+        slot = (eoff - hoff) // max(n, 1)
+        by_sha = {}                                              # content hash -> path hash, from the manifest
+        try:
+            for f, w, v in P([v for f, w, v in P(man) if f == 1][0]):
+                if f == 3:
+                    e = P(v); dig = [x[2] for x in P([x[2] for x in e if x[0] == 1][0]) if x[0] == 1][0]
+                    url = [x[2] for x in e if x[0] == 2]; uh = [x[2] for x in e if x[0] == 3]
+                    by_sha[dig] = (url[0].decode() if url and url[0] else None, uh[0] if uh else None)
+        except Exception: s.rep["notes"].append("Defold manifest not read; files keep their hash names")
+        files = []; enc = 0
+        for k in range(n):
+            off, size, csize, flags = struct.unpack_from(">IIII", arci, eoff + 16 * k)
+            dig = arci[hoff + slot * k:hoff + slot * k + hlen]
+            if flags & 1: enc += 1; continue
+            d = arcd[off:off + (csize if csize != 0xFFFFFFFF else size)]
+            if csize != 0xFFFFFFFF and csize < size:
+                try: d = lz4.block.decompress(d, uncompressed_size=size)
+                except Exception: s.rep["notes"].append(f"Defold entry {k}: could not decompress"); continue
+            files.append((dig, d))
+        # names: hash every resource path mentioned anywhere and match it to the manifest's path hashes
+        mentioned = set()
+        for _, d in files: mentioned.update(re.findall(rb"/[\w./\-]+\.\w+c\b", d))
+        by_hash = {s._defold_hash(p): p.decode() for p in mentioned}
+        named = []
+        for dig, d in files:
+            url, uh = by_sha.get(dig, (None, None))
+            named.append((url or by_hash.get(uh) or f"/_unnamed/{dig.hex()[:16]}", d))
+        s.rep["notes"].append(f"Defold archive: {len(named)} files, {sum(1 for p, _ in named if not p.startswith('/_unnamed'))} with their real path" + (f"; {enc} encrypted files skipped" if enc else ""))
+        textures = {}; pics = snd = 0
+        for path, d in named:
+            s.put(d, f"defold-files/{path.lstrip('/')}", "defold_files", dedupe=False)
+            stem = safe(Path(path).stem)
+            if d[:4] == b"OggS": snd += bool(s.put(d, f"sounds/{stem}.ogg", "sounds"))
+            elif d[:4] == b"RIFF" and d[8:12] == b"WAVE": snd += bool(s.put(d, f"sounds/{stem}.wav", "sounds"))
+            elif path.endswith(".texturec") or (path.startswith("/_unnamed") and len(d) > 4096 and d[4:5] == b"\x0a"):
+                try: im = s._defold_texture(d)
+                except Exception as e: im = f"not read ({str(e)[:60]})"
+                if isinstance(im, str):
+                    if not path.startswith("/_unnamed") or "compressed" in im: s.rep["not_unpacked"].append(f"{path}: {im}")
+                    continue
+                textures[path] = im; b = io.BytesIO(); im.save(b, "PNG")
+                pics += bool(s.put(b.getvalue(), f"art/defold-textures/{stem}.png", "art"))
+        # atlases: each animation's frames are rectangles on a texture
+        for path, d in named:
+            if not path.endswith(".texturesetc"): continue
+            try:
+                t = P(d); tex = next(v.decode() for f, w, v in t if f == 1 and w == 2)
+                im = textures.get(tex)
+                if im is None: continue
+                uv = next((v for f, w, v in t if f == 14 and w == 2), b"")
+                fidx = [v for f, w, v in t if f == 13 and w == 0]
+                quads = [struct.unpack_from("<8f", uv, 32 * i) for i in range(len(uv) // 32)]
+                k = 0; sheet = "defold-" + safe(Path(path).stem)
+                for f, w, v in t:
+                    if f != 5 or w != 2: continue
+                    a = {}; aid = "x"
+                    for x, wy, y in P(v):
+                        if x == 1: aid = y.decode("utf-8", "replace")
+                        else: a.setdefault(x, y)
+                    st, en = a.get(4, 0), a.get(5, 0)
+                    for j, fr in enumerate(range(st, en)):
+                        q = quads[fidx[fr] if fr < len(fidx) else fr] if quads else None
+                        if not q: continue
+                        us, vs = q[0::2], q[1::2]
+                        box = (round(min(us) * im.width), round((1 - max(vs)) * im.height), round(max(us) * im.width), round((1 - min(vs)) * im.height))
+                        if box[2] <= box[0] or box[3] <= box[1]: continue
+                        piece = im.crop(box)
+                        if abs(q[0] - q[2]) > 1e-6: piece = piece.rotate(90, expand=True)   # packed sideways
+                        b = io.BytesIO(); piece.save(b, "PNG")
+                        k += bool(s.put(b.getvalue(), f"art/pieces/{sheet}/{safe(aid if en - st == 1 else f'{aid}-{j:02d}')}.png", "art"))
+                if k: s.rep["sheets_cut"].append(dict(sheet=sheet, image=tex, pieces=k))
+            except Exception as e:
+                s.rep["notes"].append(f"{path}: atlas not cut ({str(e)[:60]})")
+        s.rep["notes"].append(f"Defold: {pics} textures and {snd} sounds")
+
     # ---------- FMOD sound banks (many Unity games keep their sounds here, not in Unity's own files) ----------
     def fmod(s):
         banks = [f for f in s.files() if f.suffix.lower() in (".bank", ".fsb") and not f.name.lower().endswith(".strings.bank")]
@@ -456,8 +725,6 @@ class Pass:
     # ---------- other engines ----------
     def others(s):
         for f in s.files():
-            if f.suffix.lower() == ".pck": s.rep["not_unpacked"].append(f"{f.name}: Godot pack; needs GDRE Tools")
-            if re.search(r"\.arc[di]\d*$", f.name): s.rep["not_unpacked"].append(f"{f.name}: Defold archive; not unpacked yet")
             if f.name == "game.unx" or f.suffix.lower() == ".unx": s.rep["not_unpacked"].append(f"{f.name}: GameMaker data; textures are usually also shipped as PNG files")
 
     # ---------- contact sheets ----------
@@ -484,7 +751,7 @@ class Pass:
             sheet.save(s.g / f"art/contact-sheet-{i // per + 1}.jpg", quality=80)
 
     def run(s):
-        for step in (s.loader_files, s.refill, s.plain, s.embedded, s.sheets, s.engine_sheets, s.unity, s.fmod, s.flash, s.others):
+        for step in (s.loader_files, s.refill, s.plain, s.embedded, s.sheets, s.engine_sheets, s.unity, s.godot, s.defold, s.fmod, s.flash, s.others):
             step()
         if (s.g / "art").exists(): s.sheets_view()
         s.rep["art_total"] = sum(s.rep["art"].values())
@@ -515,7 +782,7 @@ def upload(slug, name, keep):
     import zipfile
     g = OUT / slug; R = f"gdrive:Game Captures/{name}"; up = g / "_upload"
     shutil.rmtree(up, ignore_errors=True); up.mkdir()
-    parts = [p for p in ("art", "sounds", "fonts", "models", "text-assets", "source-data", "store-page", "assets.json", "download.json") if (g / p).exists()]
+    parts = [p for p in ("art", "sounds", "fonts", "models", "text-assets", "godot-files", "defold-files", "source-data", "store-page", "assets.json", "download.json") if (g / p).exists()]
     units = []                                                          # (relative path, is folder)
     for p in parts:
         q = g / p
