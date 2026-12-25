@@ -45,11 +45,11 @@ jobs:
 
   capture:
     needs: plan
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    runs-on: macos-15  # Linux runners have no graphics and time out on animated sites
+    timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 15
+      max-parallel: 5
       matrix:
         site: ${{ fromJson(needs.plan.outputs.sites) }}
     env:
@@ -63,9 +63,17 @@ jobs:
           python-version: "3.12"
       - name: Tools
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg rclone > /dev/null
+          for t in ffmpeg rclone; do command -v $t > /dev/null || brew install -q $t > /dev/null; done
           pip install -q numpy pillow playwright
-          python -m playwright install --with-deps chromium > /dev/null
+          python -m playwright install chromium > /dev/null
+      - name: Graphics check
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b = p.chromium.launch(args=["--use-angle=metal", "--enable-gpu"])
+              print("renderer:", b.new_page().evaluate("(() => { const g = document.createElement('canvas').getContext('webgl'); return g && g.getParameter(g.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL) })()"))
+          PY
       - name: Capture
         run: python websites/capture_sites_scroll.py --sites "websites/$LIST.json" --out out --only "$SITE" --stages "$STAGES" --workers 1
       - name: Upload to Google Drive
