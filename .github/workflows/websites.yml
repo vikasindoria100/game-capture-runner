@@ -14,6 +14,11 @@ on:
         description: "Stages"
         required: true
         default: desktop,mobile,inner,video
+      machine:
+        description: "macOS runner"
+        type: choice
+        options: [macos-latest, macos-15, macos-14]
+        default: macos-latest
 
 permissions:
   contents: read
@@ -45,7 +50,7 @@ jobs:
 
   capture:
     needs: plan
-    runs-on: macos-15  # Linux runners have no graphics and time out on animated sites
+    runs-on: ${{ inputs.machine }}  # Linux runners have no graphics and time out on animated sites
     timeout-minutes: 75
     strategy:
       fail-fast: false
